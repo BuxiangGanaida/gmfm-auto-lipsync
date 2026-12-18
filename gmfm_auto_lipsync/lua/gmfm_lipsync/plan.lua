@@ -1,3 +1,4 @@
+local intensity=include("gmfm_lipsync/intensity.lua")
 local settle=include("gmfm_lipsync/settle.lua")
 local factory = include("gmfm_lipsync/speech.lua")
 local mandarin = include("gmfm_lipsync/mandarin.lua")
@@ -6,9 +7,9 @@ local timing = include("gmfm_lipsync/timing.lua")
 return function(p, fps, preview)
     local text = factory(mandarin,p.speech or "auto")
     local first = math.Round(p.first or 0)
-    local n, rows
+    local n, rows, spans
     if p.mode == "text" then
-        rows,n = timing.render(text,p.text,fps,p.seconds or 0,p.speed or 1,p.smooth,p.pause or 1,p.ui)
+        rows,n,spans = timing.render(text,p.text,fps,p.seconds or 0,p.speed or 1,p.smooth,p.pause or 1,p.ui)
         if not rows then return nil,n end
     else
         local clip = p.clip
@@ -52,7 +53,7 @@ return function(p, fps, preview)
     if not n or n < 2 or n > math.min(1800,30*fps) then return nil,"length" end
     if preview then return {n=n,first=first,fps=fps} end
     rows=settle(rows,n,fps,p.smooth or .32)
-    local bytes = {}
+    if spans then intensity(rows,spans,fps) end local bytes = {}
     for f=0,n do
         for j=1,7 do
             bytes[#bytes+1] = string.char(math.Round(255*math.Clamp(rows[f][j] or 0,0,1)))

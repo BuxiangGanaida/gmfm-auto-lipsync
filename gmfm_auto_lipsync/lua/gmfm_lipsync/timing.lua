@@ -1,6 +1,7 @@
 -- Text timing for the speech curve engine (Lua 5.1).
 -- {x1.5:...} local rate, {0.5s} rest, {2s:...} timed phrase,
 -- {+0.3} extend the preceding syllable. All explicit times are seconds.
+-- {soft:...} and {strong:...} attach intensity without changing duration.
 local M = {}
 local floor, min, max = math.floor, math.min, math.max
 local function finite(x)
@@ -42,7 +43,13 @@ local function readTag(tag, index, fps, en)
     local rate = decimal(head:match("^x%s*(.-)$"))
     local add = decimal(head:match("^%+%s*([%d.]+)%s*s?$"))
     local time = decimal(head:match("^([%d.]+)%s*s$"))
-    if rate then
+    local level
+    if head=="soft" or head=="strong" then
+        if not body then
+            return problem(en,index,"强度标记缺少冒号和文本，例如 {soft:轻声}。","Add a colon and text, as in {soft:hello}.")
+        end
+        level=head
+    elseif rate then
         if rate < 0.5 or rate > 2 then
             return problem(en,index,"局部语速应为 0.5 至 2 倍。","Local speed must be between 0.5 and 2.")
         end
@@ -61,13 +68,13 @@ local function readTag(tag, index, fps, en)
                 "Duration must round to at least one frame and cannot exceed 30 seconds.")
         end
     else
-        return problem(en,index,"格式错误，请用 {x1.5:快说}、{0.5s}、{2s:慢说} 或 好{+0.3}。",
-            "Use {x1.5:ni hao}, {0.5s}, {2s:ni hao} or hao{+0.3}.")
+        return problem(en,index,"格式错误，请用 {x1.5:快说}、{0.5s}、{2s:慢说}、好{+0.3}、{soft:轻声} 或 {strong:强调}。",
+            "Use {x1.5:ni hao}, {0.5s}, {2s:ni hao}, hao{+0.3}, {soft:hello} or {strong:yes}.")
     end
     if body and body:match("^%s*$") then
         return problem(en,index,"冒号后缺少发音文本。","Add text after the colon.")
     end
-    return {index=index, body=body, rate=rate or 1, time=time, add=add}
+    return {index=index, body=body, rate=rate or 1, time=time, add=add, level=level}
 end
 
 -- Validate the whole control structure before invoking the pronunciation
@@ -188,7 +195,7 @@ local function scan(engine, text, fps, en)
                     end
                 else
                     if token.py then voices = voices+1 end
-                    items[#items+1] = {token=token, group=group, rate=part.rate}
+                    items[#items+1] = {token=token, group=group, rate=part.rate, level=part.level}
                 end
             end
             if part.index and count == voices then
@@ -313,13 +320,14 @@ function M.render(engine, text, fps, seconds, speed, smooth, pause, language)
             -- Speech windows share their boundary. Before a rest, release
             -- the endpoint so exactly the requested number of frames are quiet.
             local rest = items[i+1] and items[i+1].token.pause
-            spans[#spans+1] = {first=cursor, last=rest and finish-1 or finish}
+            spans[#spans+1] = {first=cursor, last=rest and finish-1 or finish,
+                level=item.level, py=item.token.py, en=item.token.en}
         end
         cursor = finish
     end
     local rows, why = engine.frames(tokens, fps, n, smooth, spans)
     if not rows then return nil, parseError(en,why) end
-    return rows, n
+    return rows, n, spans
 end
 
 return M

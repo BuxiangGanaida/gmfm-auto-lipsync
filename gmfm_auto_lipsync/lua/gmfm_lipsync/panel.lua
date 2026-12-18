@@ -14,6 +14,46 @@ local function entry(el)
         end
     end
 end
+-- UTF-8 caret offsets, zero-based and half-open. Never normalize displayed text.
+local function emphasisEdit(raw,lo,hi,style,normalize)
+    if not lo or not hi then return end
+    if lo>hi then lo,hi=hi,lo end
+    if lo<0 or hi>utf8.len(raw) then return end
+    local function slice(i,j)
+        if i>=j then return "" end
+        return utf8.sub(raw,i+1,j)
+    end
+    local normalized=normalize(raw):lower()
+    local from=1
+    while true do
+        local a,b,key=normalized:find("{([a-z]+):[^{}]+}",from)
+        if not a then break end
+        if key=="soft" or key=="strong" then
+            local start,stop=utf8.len(normalized:sub(1,a-1)),utf8.len(normalized:sub(1,b))
+            if lo>=start and hi<=stop and (lo<stop or lo==hi) then
+                local body=slice(start+#key+2,stop-1)
+                local part=style and ("{"..style..":"..body.."}") or body
+                return slice(0,start)..part..slice(stop,utf8.len(raw)),start+utf8.len(part)
+            end
+        end
+        from=b+1
+    end
+    if lo==hi or not style then return nil,"range" end
+    local body=slice(lo,hi)
+    if not body:find("%S") or normalize(body):find("[{}]") or normalize(slice(0,lo)):find("{[^}]*$") then return end
+    local part="{"..style..":"..body.."}"
+    return slice(0,lo)..part..slice(hi,utf8.len(raw)),lo+utf8.len(part)
+end
+local function selectedSpan(raw,pos,sel)
+    if type(sel)~="string" or sel=="" then return end
+    local len=utf8.len(sel)
+    local left=pos>=len and utf8.sub(raw,pos-len+1,pos)==sel
+    local right=pos+len<=utf8.len(raw) and utf8.sub(raw,pos+1,pos+len)==sel
+    if left and not right then return pos-len,pos end
+    if right and not left then return pos,pos+len end
+    return nil,nil,"ambiguous"
+end
+
 return function(api)
 local L,cn=api.L,api.cn
 local seen=CreateClientConVar("gmfm_lipsync_intro","0",true,false)
@@ -165,9 +205,86 @@ local function open(ent,state,selection)
     pauseBox:SetTooltip(L("停顿秒数，默认 0.1 秒","Seconds of silence, default 0.1"))
     local secondsLabel=make("DLabel",width-176,0,24,28,L("秒","s"))
     local caret
+    local mark,marked,span,markButton
+    -- Some TextEntry builds expose only the caret. Track a drag in
+    -- character offsets and discard it if the buffer or caret changes.
+    local drag,startPos,endPos,source
+    local function forgetDrag()
+        drag,startPos,endPos,source=nil,nil,nil,nil
+    end
+    local function rememberSpan(self)
+        caret=self:GetCaretPos()
+        local raw=self:GetValue()
+        local down=input.IsMouseDown(MOUSE_LEFT)
+        if source~=raw then forgetDrag() end
+        if down and not drag and self:IsHovered() and self:HasFocus() then
+            drag,startPos,source=true,caret,raw
+        end
+        if drag then
+            endPos=caret
+            if not down then drag=false end
+        elseif endPos~=caret then forgetDrag() end
+        span=nil
+        if type(self.GetSelectedText)=="function" then
+            local ok,sel=pcall(self.GetSelectedText,self)
+            if ok and type(sel)=="string" and sel~="" then span={self:GetValue(),sel} end
+        end
+    end
+    local function clearSpan()
+        mark,marked,span=nil,nil,nil
+        forgetDrag()
+        markButton:SetText(L("标起点","Mark start"))
+    end
+    local count=detailed and 4 or 3
+    local unit=math.floor((width+6)/count)-6
+    local offset=detailed and unit+6 or 0
+    markButton=button(0,0,unit,L("标起点","Mark start"),function()
+        if mark and marked==text:GetValue() then clearSpan() return end
+        marked=text:GetValue()
+        mark=caret or utf8.len(marked)
+        markButton:SetText(L("取消标记","Cancel mark"))
+        feedback(L("将光标移到结束位置，再点轻声或强调。","Move the caret to the end, then choose Soft or Strong."))
+        text:RequestFocus()
+        text:SetCaretPos(mark)
+    end)
+    local function applyStyle(style)
+        if text:HasFocus() then rememberSpan(text) end
+        local raw=text:GetValue()
+        local pos=caret or utf8.len(raw)
+        local lo,hi=pos,pos
+        if mark and marked==raw then lo=mark
+        elseif span and span[1]==raw then
+            lo,hi=selectedSpan(raw,pos,span[2])
+            if not lo and source==raw and endPos==pos and startPos~=pos then lo,hi=startPos,pos end
+            if not lo then return feedback(L("请重新拖选，或在高级设置中标起点。","Select again or use Mark start in Advanced."),true) end
+        elseif source==raw and endPos==pos and startPos~=pos then lo,hi=startPos,pos
+        end
+        local value,after=emphasisEdit(raw,lo,hi,style,api.normalize)
+        if not value then
+            if after=="range" then return feedback(L("请拖选文字，或将光标放在已有强度标记内。","Drag to select text or click inside a Soft or Strong tag."),true) end
+            return feedback(L("请避开时间标记和空白。","Avoid timing tags and blank ranges."),true)
+        end
+        if #value>4096 then return feedback(L("台词过长。","Dialogue too long."),true) end
+        clearSpan()
+        text:SetText(value)
+        text:RequestFocus()
+        text:SetCaretPos(after)
+        caret=after
+        timer.Simple(0,function()
+            if IsValid(text) and text:GetValue()==value and text:HasFocus() then text:SetCaretPos(after) end
+        end)
+        feedback(L("已修改台词标记，生成或更新后生效。","Tag edited. Generate or update to apply."))
+    end
+    local soft=button(offset,0,unit,L("轻声","Soft"),function() applyStyle("soft") end)
+    local normal=button(offset+unit+6,0,unit,L("正常","Normal"),function() applyStyle(nil) end)
+    local strong=button(offset+2*(unit+6),0,width-offset-2*(unit+6),L("强调","Strong"),function() applyStyle("strong") end)
+    for _,b in ipairs({markButton,soft,normal,strong}) do
+        b:SetTooltip(not detailed and L("拖选文字后选择强度。点进已有标记，选正常即可取消。","Drag to select words. Click inside a tag and choose Normal to remove it.") or L("拖选文字，或标起点后移动光标。光标在标记内可修改整段，正常移除标记。","Drag to select text or mark the start and move the caret. Inside a tag, edit the whole tag or use Normal to remove it."))
+    end
+
     local originalBlur=text.OnLoseFocus
     text.OnLoseFocus=function(self)
-        caret=self:GetCaretPos()
+        rememberSpan(self)
         originalBlur(self)
     end
     local addPause=button(width-150,0,150,L("插入停顿","Insert Pause"),function()
@@ -337,6 +454,9 @@ local function open(ent,state,selection)
         row(txt,28,textLabel,pauseBox,secondsLabel,addPause)
         if not txt then row(choice=="combined",28,textLabel) end
         row(choice~="audio",70,text)
+        markButton:SetVisible(txt and detailed)
+        if txt and detailed then markButton:SetY(y) end
+        row(txt,28,soft,normal,strong)
         row(detailed and choice~="audio",28,pronunci)
         startLabel:SetText(active and L("新建或移动","New / move") or L("起始帧","Start frame"))
         row(true,28,startLabel,first,use,rate)
@@ -399,6 +519,7 @@ local function open(ent,state,selection)
         end)
     end
     restore=function(p)
+        clearSpan()
         if p.separate~=nil and not prior then independent:SetChecked(game.SinglePlayer() and p.separate==true) end
         clip=p.clip
         text:SetText(p.text or "")
@@ -558,7 +679,8 @@ local function open(ent,state,selection)
     w.Think=function(self)
         think(self)
         followFrame()
-        if text:HasFocus() then caret=text:GetCaretPos() end
+        if mark and marked~=text:GetValue() then clearSpan() end
+        if text:HasFocus() then rememberSpan(text) end
         if RealTime()<due then return end
         due=RealTime()+.25
         local stamp=table.concat({choice,spoken,text:GetValue(),prior and prior.result.first or startFrame(),speed:GetValue(),seconds:GetValue(),
